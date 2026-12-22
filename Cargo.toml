@@ -1,0 +1,51 @@
+[workspace]
+members = ["xtask"]
+
+[package]
+name = "pitch_correct"
+version = "0.1.0"
+edition = "2021"
+description = "A vocal pitch editor: correct notes by hand on a piano roll"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+# `cargo run --features standalone --bin pitch_correct_standalone` opens the editor as a desktop app.
+standalone = ["nih_plug/standalone"]
+
+[[bin]]
+name = "pitch_correct_standalone"
+path = "src/main.rs"
+required-features = ["standalone"]
+
+[dependencies]
+# `assert_process_allocs` panics (debug builds only) if the audio thread allocates.
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+realfft = "3"
+# Lock-free queues between the audio thread and the worker.
+rtrb = "0.3"
+serde = { version = "1", features = ["derive", "rc"] }
+base64 = "0.22"
+hound = "3.5"
+# Native open/save dialogs.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+# The DSP is far too slow to test unoptimized.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# baseview's macOS view code trips Rust's debug-build null pointer checks when the window isn't
+# attached yet. Release builds are unaffected.
+[profile.dev.package.baseview]
+debug-assertions = false
