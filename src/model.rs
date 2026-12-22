@@ -1,12 +1,14 @@
 //! The document: recordings on the song's timeline, the notes found in them, and what you've done
 //! to those notes. Recordings never change; every edit is a number on a [`Note`].
 
-use crate::analysis::{notes, Analysis};
+use crate::analysis::{notes, pitch::runs, Analysis};
 use crate::codec;
+use crate::render::Warp;
 use crate::theory::Tonality;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -15,6 +17,10 @@ const MAX_STRETCH: i64 = 4;
 /// The silence between notes can be squeezed up to this much.
 const MAX_GAP_SQUEEZE: i64 = 8;
 pub const MIN_NOTE_S: f32 = 0.04;
+/// Silence around copied notes, in pitch frames.
+const COPY_MARGIN: usize = 2;
+/// Fade at the ends of copied audio.
+const COPY_FADE_S: f32 = 0.003;
 
 pub type NoteId = u64;
 
@@ -50,6 +56,33 @@ impl Source {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// A part of the recording with silence around it. `part.start - before` has to be a whole
+    /// number of pitch frames.
+    fn cut(&self, part: Range<usize>, before: usize, after: usize) -> Self {
+        let fade = (COPY_FADE_S * self.sample_rate) as usize;
+        let cut = |c: &Vec<f32>| {
+            let mut out = vec![0.0; before];
+            out.extend_from_slice(&c[part.clone()]);
+            for i in 0..fade.min(part.len() / 2) {
+                let g = (i as f32 + 0.5) / fade as f32;
+                if before > 0 {
+                    out[before + i] *= g;
+                }
+                if after > 0 {
+                    out[before + part.len() - 1 - i] *= g;
+                }
+            }
+            out.resize(before + part.len() + after, 0.0);
+            out
+        };
+        Self {
+            sample_rate: self.sample_rate,
+            channels: self.channels.iter().map(cut).collect(),
+            analysis: self.analysis.cut(part.clone(), before, after, self.sample_rate),
+            encoded: OnceLock::new(),
+        }
     }
 
     /// The audio as text for the project file. Worked out once and kept.
@@ -93,6 +126,8 @@ pub struct Note {
     /// Semitones.
     pub formant: f32,
     pub gain_db: f32,
+    /// Extra gain for the hissing consonants.
+    pub sibilants_db: f32,
     pub muted: bool,
     /// Hand-drawn pitch, in semitones from the note's own pitch. One value per pitch frame from the
     /// start of the note, or empty if nothing was drawn.
@@ -114,6 +149,7 @@ impl Default for Note {
             glide_ms: 60.0,
             formant: 0.0,
             gain_db: 0.0,
+            sibilants_db: 0.0,
             muted: false,
             pen: Vec::new(),
         }
@@ -195,6 +231,30 @@ impl Clip {
         self.notes.iter().position(|n| n.id == id)
     }
 
+    /// The pitch frames a note covers.
+    pub fn frames_of(&self, n: &Note) -> Range<usize> {
+        let track = &self.source.analysis.track;
+        let end = n.end.div_ceil(track.hop).min(track.frames());
+        (n.start / track.hop).min(end)..end
+    }
+
+    /// Ranges of frames where a note hisses.
+    pub fn sibilants_of(&self, n: &Note) -> Vec<(usize, usize)> {
+        let track = &self.source.analysis.track;
+        let frames = self.frames_of(n);
+        let from = frames.start;
+        let flags: Vec<bool> = frames.map(|f| track.is_sibilant(f)).collect();
+        runs(&flags).into_iter().map(|(a, b)| (a + from, b + from)).collect()
+    }
+
+    /// When a note is heard to start, in song time. That's where its vowel starts: singers put
+    /// the consonant before the beat.
+    pub fn onset_s(&self, n: &Note, warp: &Warp) -> f64 {
+        let track = &self.source.analysis.track;
+        let voiced = self.frames_of(n).find(|&f| track.voiced[f]).map_or(n.start, |f| f * track.hop);
+        self.start_s() + warp.to_out(voiced.clamp(n.start, n.end) as f64) / self.sample_rate() as f64
+    }
+
     /// Whether note `i` and the next were sung without a gap. They then share an edge, also after
     /// moving one of them.
     pub fn touches_next(&self, i: usize) -> bool {
@@ -257,15 +317,23 @@ impl Clip {
 
     /// Stretch a note by moving its start or end to `to`, or as near as it can go.
     pub fn move_edge(&mut self, from: &[Note], id: NoteId, end: bool, to: i64) {
-        let rate = self.sample_rate();
         self.notes = from.to_vec();
-        let Some(i) = self.index_of(id) else { return };
+        if let Some(i) = self.index_of(id) {
+            self.put_edge(i, end, to);
+        }
+    }
+
+    fn put_edge(&mut self, i: usize, end: bool, to: i64) {
+        let rate = self.sample_rate();
+        let from = &self.notes;
+        let touches_before = i > 0 && touches(from, i - 1);
+        let touches_after = touches(from, i);
         let n = &from[i];
         let (mut lo, mut hi);
         if end {
             (lo, hi) = (n.out_start + n.min_len(rate), n.out_start + n.max_len());
             match from.get(i + 1) {
-                Some(next) if touches(from, i) => {
+                Some(next) if touches_after => {
                     lo = lo.max(next.out_end - next.max_len());
                     hi = hi.min(next.out_end - next.min_len(rate));
                 }
@@ -275,7 +343,7 @@ impl Clip {
         } else {
             (lo, hi) = (n.out_end - n.max_len(), n.out_end - n.min_len(rate));
             match i.checked_sub(1).map(|p| &from[p]) {
-                Some(prev) if touches(from, i - 1) => {
+                Some(prev) if touches_before => {
                     lo = lo.max(prev.out_start + prev.min_len(rate));
                     hi = hi.min(prev.out_start + prev.max_len());
                 }
@@ -289,12 +357,12 @@ impl Clip {
         let to = to.clamp(lo, hi);
         if end {
             self.notes[i].out_end = to;
-            if touches(from, i) {
+            if touches_after {
                 self.notes[i + 1].out_start = to;
             }
         } else {
             self.notes[i].out_start = to;
-            if i > 0 && touches(from, i - 1) {
+            if touches_before {
                 self.notes[i - 1].out_end = to;
             }
         }
@@ -302,19 +370,69 @@ impl Clip {
 
     /// Put notes back where they were sung, as far as the others leave room.
     pub fn reset_timing(&mut self, ids: &HashSet<NoteId>) {
-        // One edge can be in the way of another, so go over them again until nothing moves.
-        for _ in 0..8 {
-            let before = self.notes.clone();
-            for n in before.iter().filter(|n| ids.contains(&n.id)) {
-                for (end, to) in [(false, n.start as i64), (true, n.end as i64)] {
-                    let from = self.notes.clone();
-                    self.move_edge(&from, n.id, end, to);
+        let selected = self.notes.iter().enumerate().filter(|(_, n)| ids.contains(&n.id));
+        let targets = selected.map(|(i, n)| (i, n.start as i64, n.end as i64)).collect();
+        self.settle(targets);
+    }
+
+    /// Move notes to where they should start and end (index, start, end), or as near as they can go.
+    fn settle(&mut self, targets: Vec<(usize, i64, i64)>) {
+        // Notes can be in each other's way. Those going left have to go first to last, those going
+        // right last to first, so go back and forth until nothing moves.
+        let mut still = 0;
+        for pass in 0..16 {
+            let mut moved = false;
+            for k in 0..targets.len() {
+                let backwards = pass % 2 == 1;
+                let (i, start, end) = targets[if backwards { targets.len() - 1 - k } else { k }];
+                for is_end in [backwards, !backwards] {
+                    let before = (self.notes[i].out_start, self.notes[i].out_end);
+                    self.put_edge(i, is_end, if is_end { end } else { start });
+                    moved |= before != (self.notes[i].out_start, self.notes[i].out_end);
                 }
             }
-            if self.notes == before {
+            still = if moved { 0 } else { still + 1 };
+            if still == 2 {
                 break;
             }
         }
+    }
+
+    /// Move notes towards the grid by `strength`, as far as their neighbours let them.
+    fn quantize(&mut self, ids: &HashSet<NoteId>, grid: Grid, strength: f32) {
+        struct Move {
+            note: usize,
+            line: i64,
+            /// Seconds to the line.
+            by: f64,
+        }
+        let warp = Warp::new(self);
+        let mut moves: Vec<Move> = Vec::new();
+        for (note, n) in self.notes.iter().enumerate().filter(|(_, n)| ids.contains(&n.id)) {
+            let onset = self.onset_s(n, &warp);
+            let line = ((onset - grid.origin) / grid.step).round();
+            moves.push(Move { note, line: line as i64, by: grid.origin + line * grid.step - onset });
+        }
+        // Quick notes can have the same nearest line. The closest one gets it, and the others keep
+        // their distance to it instead of piling up there.
+        for group in moves.chunk_by_mut(|a, b| a.line == b.line) {
+            let by = group.iter().map(|m| m.by).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+            group.iter_mut().for_each(|m| m.by = by);
+        }
+        let start_of = |m: &Move| {
+            self.notes[m.note].out_start + (m.by * strength as f64 * self.sample_rate() as f64).round() as i64
+        };
+        let targets = moves.iter().enumerate().map(|(k, m)| {
+            let (n, start) = (&self.notes[m.note], start_of(m));
+            let end = match moves.get(k + 1).filter(|next| next.note == m.note + 1) {
+                _ if !self.touches_next(m.note) => n.out_end + start - n.out_start,
+                Some(next) => start_of(next),
+                None => n.out_end,
+            };
+            (m.note, start, end)
+        });
+        let targets = targets.collect();
+        self.settle(targets);
     }
 
     /// Cut a note in two at a sample of the recording. The first half keeps its id. Returns the
@@ -330,8 +448,7 @@ impl Clip {
         if at < n.start + shortest || at + shortest > n.end {
             return None;
         }
-        let stretch = n.out_len() as f64 / (n.end - n.start) as f64;
-        let out_at = n.out_start + ((at - n.start) as f64 * stretch).round() as i64;
+        let out_at = (Warp::new(self).to_out(at as f64).round() as i64).clamp(n.out_start + 1, n.out_end - 1);
         let part = |start: usize, end: usize, pen: &[Option<f32>]| {
             let center = notes::center(track, start / hop..end.div_ceil(hop));
             // Drawn pitches stay where they are even though the centre moved.
@@ -388,8 +505,7 @@ impl Clip {
         if b < a + (0.05 * self.sample_rate()) as usize {
             return None;
         }
-        let channels = self.source.channels.iter().map(|c| c[a..b].to_vec()).collect();
-        let source = Arc::new(Source::new(channels, self.sample_rate()));
+        let source = Arc::new(self.source.cut(a..b, 0, 0));
         let inside = |n: &&Note| {
             n.start > a && n.end < b - 1 && n.out_start > a as i64 && n.out_end < b as i64 - 1
         };
@@ -403,10 +519,33 @@ impl Clip {
         Some(Self { id: next_id(), start: self.start + a as i64, notes: notes.collect(), source })
     }
 
+    /// Neighbouring notes as a clip of their own, at the same place in the song.
+    fn excerpt(&self, notes: Range<usize>) -> Option<Self> {
+        let hop = self.source.analysis.track.hop;
+        let notes = self.notes.get(notes)?;
+        let (first, last) = (notes.first()?, notes.last()?);
+        let margin = COPY_MARGIN * hop;
+        // Whole pitch frames, so hand-drawn pitch stays lined up.
+        let before = margin + first.start % hop;
+        // Stretched notes need room.
+        let grown = (last.out_end - first.out_start) - (last.end - first.start) as i64;
+        let source = self.source.cut(first.start..last.end, before, margin + grown.max(0) as usize);
+        let out_from = first.out_start - before as i64;
+        let moved = notes.iter().map(|n| Note {
+            id: next_id(),
+            start: n.start - first.start + before,
+            end: n.end - first.start + before,
+            out_start: n.out_start - out_from,
+            out_end: n.out_end - out_from,
+            ..n.clone()
+        });
+        Some(Self { id: next_id(), start: self.start + out_from, notes: moved.collect(), source: Arc::new(source) })
+    }
+
     /// Whether the notes make sense: for data from a project file.
     fn is_valid(&self) -> bool {
         let finite = |n: &Note| {
-            [n.center, n.shift, n.vibrato, n.drift, n.glide_ms, n.formant, n.gain_db].iter().all(|x| x.is_finite())
+            [n.center, n.shift, n.vibrato, n.drift, n.glide_ms, n.formant, n.gain_db, n.sibilants_db].iter().all(|x| x.is_finite())
                 && n.pen.iter().flatten().all(|x| x.is_finite())
         };
         let (mut end, mut out_end) = (0, 0);
@@ -425,6 +564,22 @@ impl Clip {
 
 fn touches(notes: &[Note], i: usize) -> bool {
     notes.get(i + 1).is_some_and(|n| n.start == notes[i].end)
+}
+
+/// Evenly spaced lines in the song, in seconds.
+#[derive(Debug, Clone, Copy)]
+pub struct Grid {
+    pub origin: f64,
+    pub step: f64,
+}
+
+/// Notes on the clipboard, with their sound and edits.
+#[derive(Debug, Clone)]
+pub struct Copied {
+    /// When the first note was heard to start.
+    onset_s: f64,
+    /// One for each run of neighbouring notes.
+    clips: Vec<Clip>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -457,6 +612,10 @@ impl Document {
         self.clips.iter().flat_map(|c| &c.notes)
     }
 
+    pub fn notes_with_clips(&self) -> impl Iterator<Item = (&Clip, &Note)> {
+        self.clips.iter().flat_map(|c| c.notes.iter().map(move |n| (c, n)))
+    }
+
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.notes().find(|n| n.id == id)
     }
@@ -473,6 +632,41 @@ impl Document {
             n.shift += (tonality.nearest(n.pitch()) - n.pitch()) * strength;
             n.drift = n.drift.min(1.0 - steady);
         });
+    }
+
+    /// Move notes towards the nearest line of the grid by `strength`.
+    pub fn quantize(&mut self, ids: &HashSet<NoteId>, grid: Grid, strength: f32) {
+        self.clips.iter_mut().for_each(|c| c.quantize(ids, grid, strength));
+    }
+
+    /// Copy the notes in `ids`. Nothing if there are none.
+    pub fn copy(&self, ids: &HashSet<NoteId>) -> Option<Copied> {
+        let mut clips = Vec::new();
+        for clip in &self.clips {
+            let chosen: Vec<bool> = clip.notes.iter().map(|n| ids.contains(&n.id)).collect();
+            clips.extend(runs(&chosen).into_iter().filter_map(|(a, b)| clip.excerpt(a..b)));
+        }
+        let first = clips.first()?;
+        Some(Copied { onset_s: first.onset_s(first.notes.first()?, &Warp::new(first)), clips })
+    }
+
+    /// Put copied notes into the song so that the first one is heard to start at `at_s`. They
+    /// replace what was there. Returns the new notes.
+    pub fn paste(&mut self, copied: &Copied, at_s: f64) -> HashSet<NoteId> {
+        // Nothing can start before the song does.
+        let earliest = copied.clips.first().map_or(0.0, |c| -c.start_s());
+        let by = (at_s - copied.onset_s).max(earliest);
+        let mut ids = HashSet::new();
+        for clip in &copied.clips {
+            let mut clip = Clip { id: next_id(), ..clip.clone() };
+            clip.start += (by * clip.sample_rate() as f64).round() as i64;
+            for n in &mut clip.notes {
+                n.id = next_id();
+                ids.insert(n.id);
+            }
+            self.insert(clip);
+        }
+        ids
     }
 
     /// Where the recordings start and end, in seconds.
@@ -594,6 +788,67 @@ mod tests {
         assert_eq!((c.notes.len(), c.notes[2].start, c.notes[2].end), (3, 57_600, 72_000));
     }
 
+    fn quantized(c: &Clip, which: &[usize], step: f64, strength: f32) -> Vec<(i64, i64)> {
+        let mut c = c.clone();
+        c.quantize(&ids(&c, which), Grid { origin: 0.0, step }, strength);
+        assert!(c.is_valid(), "{:?}", out(&c));
+        out(&c)
+    }
+
+    #[test]
+    fn quantizing_keeps_notes_joined_and_lengths_free() {
+        // Notes start at 0.2, 0.5 and 1.2 s. Quarter-second lines.
+        let c = clip();
+        assert_eq!(quantized(&c, &[0, 1, 2], 0.25, 1.0), [(12_000, 24_000), (24_000, 48_000), (60_000, 74_400)]);
+        assert_eq!(quantized(&c, &[2], 0.25, 0.5), [(9_600, 24_000), (24_000, 48_000), (58_800, 73_200)]);
+        // On the grid already.
+        assert_eq!(quantized(&c, &[1], 0.25, 1.0), out(&c));
+        // Only the second note was selected; the first one gets shorter to stay joined.
+        assert_eq!(quantized(&c, &[1], 0.4, 1.0), [(9_600, 19_200), (19_200, 43_200), (57_600, 72_000)]);
+    }
+
+    #[test]
+    fn quick_notes_keep_their_spacing() {
+        // Notes at 0.2 and 0.5 s are both closest to the line at 0.36 s, the second one more so.
+        let got = quantized(&clip(), &[0, 1], 0.36, 1.0);
+        assert_eq!(got[1].0 - got[0].0, 14_400, "{got:?}");
+        assert!((got[1].0 - 17_280).abs() <= 1, "{got:?}");
+    }
+
+    #[test]
+    fn a_whole_run_of_notes_can_move_past_where_the_others_were() {
+        let source = Arc::new(Source::new(vec![vec![0.0; 192_000]], RATE));
+        let notes = (0..12).map(|i| Note::new(24_000 + i * 6_000, 24_000 + i * 6_000 + 5_000, 60.0)).collect();
+        let c = Clip { id: 1, start: 0, source, notes };
+        for by in [-9_000, 9_000] {
+            let mut moved = c.clone();
+            let targets = c.notes.iter().enumerate().map(|(i, n)| (i, n.out_start + by, n.out_end + by)).collect();
+            moved.settle(targets);
+            assert!(moved.is_valid());
+            for (a, b) in moved.notes.iter().zip(&c.notes) {
+                assert_eq!((a.out_start, a.out_end), (b.out_start + by, b.out_end + by));
+            }
+        }
+    }
+
+    #[test]
+    fn copies_leave_out_the_notes_in_between() {
+        let mut doc = Document { clips: vec![clip()], ..Default::default() };
+        doc.clips[0].notes[2].shift = 2.0;
+        let copied = doc.copy(&ids(&doc.clips[0], &[0, 2])).unwrap();
+        let new = doc.paste(&copied, 5.0);
+        assert_eq!((doc.clips.len(), new.len()), (3, 2));
+        assert!(doc.clips.iter().all(|c| c.is_valid()));
+        let start = |c: &Clip| c.start + c.notes[0].out_start;
+        assert_eq!(start(&doc.clips[1]), 240_000);
+        assert_eq!(start(&doc.clips[2]) - start(&doc.clips[1]), 48_000, "as far apart as before");
+        assert_eq!(doc.clips[2].notes[0].shift, 2.0);
+        // Pasted before the start of the song, it goes to the start.
+        doc.paste(&copied, -3.0);
+        assert_eq!(doc.clips[0].start, 0);
+        assert!(doc.copy(&HashSet::new()).is_none());
+    }
+
     #[test]
     fn a_new_recording_replaces_what_it_covers() {
         let mut doc = Document::default();
@@ -632,6 +887,12 @@ mod tests {
         let plain = |d: &Document| d.notes().map(|n| Note { id: 0, ..n.clone() }).collect::<Vec<_>>();
         assert_eq!(plain(&back), plain(&doc));
         assert_eq!(back.clips[0].source.channels, doc.clips[0].source.channels);
+
+        // Projects from before a setting existed get its default.
+        let old = text.replace(",\"sibilants_db\":0.0", "");
+        assert_ne!(old, text);
+        let back = serde_json::from_str::<SavedProject>(&old).unwrap().open();
+        assert_eq!(plain(&back), plain(&doc));
 
         // Nonsense notes are replaced by fresh ones instead of reaching the renderer.
         let broken = text.replace("\"out_start\":57600", "\"out_start\":1");

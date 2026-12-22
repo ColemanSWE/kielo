@@ -183,7 +183,11 @@ fn take_consonants(notes: &mut [Segment], track: &PitchTrack) {
         let floor = if i > 0 { notes[i - 1].end } else { 0 };
         let n = &mut notes[i];
         let limit = floor.max(n.start.saturating_sub(MAX_ATTACK));
-        while n.start > limit && track.rms[n.start - 1] > threshold {
+        // A long "s" comes along whole, so it can be turned down whole.
+        while n.start > floor
+            && (n.start > limit || track.is_sibilant(n.start - 1))
+            && track.rms[n.start - 1] > threshold
+        {
             n.start -= 1;
         }
     }
@@ -191,7 +195,7 @@ fn take_consonants(notes: &mut [Segment], track: &PitchTrack) {
         let ceiling = notes.get(i + 1).map_or(track.frames() - 1, |n| n.start);
         let n = &mut notes[i];
         let limit = ceiling.min(n.end + MAX_RELEASE);
-        while n.end < limit && track.rms[n.end] > threshold {
+        while n.end < ceiling && (n.end < limit || track.is_sibilant(n.end)) && track.rms[n.end] > threshold {
             n.end += 1;
         }
     }
@@ -245,5 +249,14 @@ mod tests {
         t.rms[25..40].fill(0.05);
         let notes = segment(&t);
         assert_eq!((notes[0].start, notes[0].end), (25, 100));
+    }
+
+    #[test]
+    fn a_long_s_comes_along_whole() {
+        let mut t = track(&[(60, 0.0), (60, 60.0), (40, 0.0)], 0.0);
+        t.rms[10..60].fill(0.05);
+        assert_eq!(segment(&t)[0].start, 60 - MAX_ATTACK, "other noise is only taken so far");
+        t.sibilant = (0..160).map(|f| (10..60).contains(&f)).collect();
+        assert_eq!(segment(&t)[0].start, 10);
     }
 }

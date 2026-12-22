@@ -5,9 +5,9 @@
 //! `assert_process_allocs` global allocator, and a crate can only have one.
 #![cfg(not(debug_assertions))]
 
-use pitch_correct::engine::Host;
-use pitch_correct::shared::Shared;
-use pitch_correct::worker::Worker;
+use kielo::engine::Host;
+use kielo::shared::Shared;
+use kielo::worker::Worker;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::Ordering::SeqCst;

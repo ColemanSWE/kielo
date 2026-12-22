@@ -3,6 +3,7 @@
 
 use super::pitch::PitchTrack;
 use crate::theory::{hz_to_midi, midi_to_hz};
+use std::ops::Range;
 
 /// Grain spacing in unvoiced sound.
 const UNVOICED_S: f32 = 0.005;
@@ -52,6 +53,46 @@ impl Marks {
         } else {
             i
         }
+    }
+
+    /// Evenly spaced unvoiced marks from the last one up to `end`, which is left out.
+    fn fill_to(&mut self, end: f64, spacing: f64) {
+        let start = *self.pos.last().unwrap_or(&0.0);
+        let steps = ((end - start) / spacing).round().max(1.0) as usize;
+        for k in 1..steps {
+            self.pos.push((start + (end - start) * k as f64 / steps as f64).round());
+            self.voiced.push(false);
+        }
+    }
+
+    /// Fill up to the end of the audio and put the last mark there.
+    fn finish(&mut self, end: f64, spacing: f64) {
+        while self.len() > 1 && self.pos[self.len() - 1] > end - 8.0 {
+            self.pos.pop();
+            self.voiced.pop();
+        }
+        self.fill_to(end, spacing);
+        self.pos.push(end);
+        self.voiced.push(false);
+    }
+
+    /// The marks for a part of the audio with silence around it.
+    pub fn cut(&self, part: Range<usize>, before: usize, after: usize, sample_rate: f32) -> Self {
+        let spacing = (UNVOICED_S * sample_rate) as f64;
+        let mut out = Self { pos: vec![0.0], voiced: vec![false] };
+        for (&pos, &voiced) in self.pos.iter().zip(&self.voiced) {
+            let at = pos - part.start as f64 + before as f64;
+            if pos <= part.start as f64 || pos >= part.end as f64 || at <= out.pos[out.len() - 1] + 8.0 {
+                continue;
+            }
+            if out.len() == 1 {
+                out.fill_to(at, spacing);
+            }
+            out.pos.push(at);
+            out.voiced.push(voiced);
+        }
+        out.finish((before + part.len() + after) as f64, spacing);
+        out
     }
 
     /// Sharpen a pitch track with the distances between pulses. The tracker averages over a 40 ms
@@ -109,31 +150,16 @@ pub fn find(audio: &[f32], track: &PitchTrack, sample_rate: f32) -> Marks {
 
     let spacing = (UNVOICED_S * sample_rate) as f64;
     let mut marks = Marks { pos: vec![0.0], voiced: vec![false] };
-    let fill_to = |marks: &mut Marks, end: f64| {
-        let start = *marks.pos.last().unwrap_or(&0.0);
-        let steps = ((end - start) / spacing).round().max(1.0) as usize;
-        for k in 1..steps {
-            marks.pos.push((start + (end - start) * k as f64 / steps as f64).round());
-            marks.voiced.push(false);
-        }
-    };
     for (_, pulses) in found {
         // Two pulses closer than this to what came before would give a uselessly thin grain.
         let Some(first) = pulses.iter().position(|&p| p > marks.pos[marks.len() - 1] + 8.0) else { continue };
-        fill_to(&mut marks, pulses[first]);
+        marks.fill_to(pulses[first], spacing);
         for &p in &pulses[first..] {
             marks.pos.push(p);
             marks.voiced.push(true);
         }
     }
-    let end = audio.len() as f64;
-    while marks.len() > 1 && marks.pos[marks.len() - 1] > end - 8.0 {
-        marks.pos.pop();
-        marks.voiced.pop();
-    }
-    fill_to(&mut marks, end);
-    marks.pos.push(end);
-    marks.voiced.push(false);
+    marks.finish(audio.len() as f64, spacing);
     marks
 }
 

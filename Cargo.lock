@@ -1721,6 +1721,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kielo"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hound",
+ "nih_plug",
+ "nih_plug_egui",
+ "realfft",
+ "rfd",
+ "rtrb 0.3.6",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2540,21 +2555,6 @@ dependencies = [
  "atomic-waker",
  "fastrand",
  "futures-io",
-]
-
-[[package]]
-name = "pitch_correct"
-version = "0.1.0"
-dependencies = [
- "base64",
- "hound",
- "nih_plug",
- "nih_plug_egui",
- "realfft",
- "rfd",
- "rtrb 0.3.6",
- "serde",
- "serde_json",
 ]
 
 [[package]]

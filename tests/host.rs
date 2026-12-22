@@ -1,10 +1,10 @@
 //! Plays the part of a host: capture a vocal, edit it, play it back, loop, bypass, bounce.
 
-use pitch_correct::engine::{Engine, Host};
-use pitch_correct::model::SavedProject;
-use pitch_correct::render::render_clip;
-use pitch_correct::shared::Shared;
-use pitch_correct::worker::Worker;
+use kielo::engine::{Engine, Host};
+use kielo::model::SavedProject;
+use kielo::render::render_clip;
+use kielo::shared::Shared;
+use kielo::worker::Worker;
 use std::f32::consts::TAU;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::Arc;

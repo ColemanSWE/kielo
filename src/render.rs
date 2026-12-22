@@ -39,14 +39,18 @@ pub struct Warp {
 impl Warp {
     pub fn new(clip: &Clip) -> Self {
         let mut anchors = vec![(0.0, 0.0)];
-        let edges = clip.notes.iter().flat_map(|n| [(n.start, n.out_start), (n.end, n.out_end)]);
-        let end = (clip.source.len(), clip.source.len() as i64);
-        for (src, out) in edges.chain([end]) {
-            let (src, out) = (src as f64, out as f64);
+        let mut push = |src: f64, out: f64| {
             if anchors.last().is_some_and(|l| src > l.0 && out > l.1) {
                 anchors.push((src, out));
             }
+        };
+        for n in &clip.notes {
+            push(n.start as f64, n.out_start as f64);
+            around_sibilants(clip, n, &mut push);
+            push(n.end as f64, n.out_end as f64);
         }
+        let end = clip.source.len() as f64;
+        push(end, end);
         Self { anchors }
     }
 
@@ -65,6 +69,39 @@ impl Warp {
         let i = self.anchors.partition_point(|&a| order(a).0 <= x).clamp(1, self.anchors.len() - 1);
         let ((x0, y0), (x1, y1)) = (order(self.anchors[i - 1]), order(self.anchors[i]));
         y0 + (x - x0) * ((y1 - y0) / (x1 - x0))
+    }
+}
+
+/// Singers hold vowels, not consonants: when a note is stretched, its sibilants keep their length
+/// and the rest makes up for it. Adds the anchors inside the note.
+fn around_sibilants(clip: &Clip, n: &Note, push: &mut impl FnMut(f64, f64)) {
+    let (len, out_len) = ((n.end - n.start) as f64, n.out_len() as f64);
+    if len == out_len {
+        return;
+    }
+    let hop = clip.source.analysis.track.hop;
+    let sibilants: Vec<(f64, f64)> = clip
+        .sibilants_of(n)
+        .into_iter()
+        .map(|(a, b)| ((a * hop).max(n.start) as f64, (b * hop).min(n.end) as f64))
+        .collect();
+    let fixed: f64 = sibilants.iter().map(|s| s.1 - s.0).sum();
+    let rest = len - fixed;
+    if fixed <= 0.0 || rest <= 0.0 {
+        return;
+    }
+    // In a note that's squeezed a lot, the vowel would vanish. Then the sibilants give in too.
+    let rest_speed = ((out_len - fixed) / rest).max(0.5 * out_len / len);
+    let speed = (out_len - rest_speed * rest) / fixed;
+    let (mut src, mut out) = (n.start as f64, n.out_start as f64);
+    for (a, b) in sibilants {
+        for (to, speed) in [(a, rest_speed), (b, speed)] {
+            out += (to - src) * speed;
+            src = to;
+            if src < n.end as f64 {
+                push(src, out);
+            }
+        }
     }
 }
 
@@ -98,6 +135,11 @@ impl Curves {
             let n = shape.note;
             out.gain[a..b].fill(if n.muted { 0.0 } else { 10f32.powf(n.gain_db / 20.0) });
             out.formant[a..b].fill(n.formant);
+            // Hiss comes from the teeth: the size of the voice doesn't change it.
+            for (a, b) in clip.sibilants_of(n) {
+                out.formant[a..b].fill(0.0);
+                out.gain[a..b].iter_mut().for_each(|g| *g *= 10f32.powf(n.sibilants_db / 20.0));
+            }
         }
         // Slide from note to note.
         for i in 1..shapes.len() {
@@ -235,7 +277,7 @@ pub fn phrases(clip: &Clip, warp: &Warp) -> Vec<Phrase> {
             (start, end, out_end - out_start).hash(&mut h);
             for n in clip.notes.iter().filter(|n| n.start >= start && n.end <= end) {
                 (n.start, n.end, n.out_start - out_start, n.out_end - out_start, n.muted).hash(&mut h);
-                for x in [n.center, n.shift, n.vibrato, n.drift, n.glide_ms, n.formant, n.gain_db] {
+                for x in [n.center, n.shift, n.vibrato, n.drift, n.glide_ms, n.formant, n.gain_db, n.sibilants_db] {
                     x.to_bits().hash(&mut h);
                 }
                 for p in &n.pen {
@@ -398,7 +440,7 @@ mod tests {
             })
             .collect();
         let rms = (0..n).map(|i| 0.1 + i as f32 / n as f32).collect();
-        let track = PitchTrack { hop: 240, midi, voiced: vec![true; n], rms };
+        let track = PitchTrack { hop: 240, midi, voiced: vec![true; n], rms, ..Default::default() };
         let center = center_of(&track, 0..n, |f| track.midi[f]);
         let note = Note { start: 0, end: n * 240, center, shift: 1.0, drift: 0.0, ..Default::default() };
         let shape = NoteShape::new(&note, &track, 48_000.0);

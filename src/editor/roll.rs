@@ -1,5 +1,6 @@
 //! The piano roll: drawing the notes, and changing them with the mouse.
 
+use super::flora::{add_grid, bud, gradient, pill};
 use super::style::*;
 use super::{Gui, Snap, Tool};
 use crate::analysis::pitch::lerp_at;
@@ -8,7 +9,7 @@ use crate::render::{Curves, Warp};
 use crate::shared::{lock, Live, Session, Shared};
 use crate::theory::{is_black_key, note_name, Scale};
 use nih_plug_egui::egui::{
-    epaint::{Mesh, Vertex, WHITE_UV},
+    epaint::Mesh,
     pos2, vec2, Align2, Color32, CursorIcon, Event, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Ui,
 };
 use std::collections::{HashMap, HashSet};
@@ -559,7 +560,7 @@ fn visible_rows(view: &View, r: Rect) -> std::ops::RangeInclusive<i32> {
 }
 
 fn draw_rows(p: &Painter, r: Rect, view: &View, doc: &Document) {
-    p.rect_filled(r, 0.0, PAPER);
+    gradient(p, r, &[LEAF_TOP, LEAF_BOTTOM]);
     let chromatic = doc.tonality.scale == Scale::Chromatic;
     for m in visible_rows(view, r) {
         let (top, bottom) = (view.y(r, m as f32 + 0.5), view.y(r, m as f32 - 0.5));
@@ -567,11 +568,11 @@ fn draw_rows(p: &Painter, r: Rect, view: &View, doc: &Document) {
         // Without a scale, show the black keys instead.
         let outside = if chromatic { is_black_key(m) } else { !doc.tonality.contains(m) };
         if outside {
-            p.rect_filled(row, 0.0, PAPER_OUT);
+            p.rect_filled(row, 0.0, ROW_OUT);
         } else if (m - doc.tonality.key).rem_euclid(12) == 0 {
-            p.rect_filled(row, 0.0, PAPER_ROOT);
+            p.rect_filled(row, 0.0, ROW_ROOT);
         }
-        p.hline(r.x_range(), bottom, Stroke::new(0.5, ROW_LINE));
+        p.hline(r.x_range(), bottom, Stroke::new(1.0, ROW_LINE));
     }
 }
 
@@ -583,7 +584,7 @@ fn draw_clips(p: &Painter, r: Rect, gui: &Gui, doc: &Document) {
         }
         let Some(drawn) = gui.drawn.clips.get(&clip.id) else { continue };
         for x in [a, b] {
-            p.vline(x, r.y_range(), Stroke::new(1.0, INK_DIM.gamma_multiply(0.5)));
+            p.vline(x, r.y_range(), Stroke::new(1.0, ON_LEAF_DIM.gamma_multiply(0.5)));
         }
         let peak = clip.source.analysis.track.peak_rms().max(1e-6);
         for n in &clip.notes {
@@ -592,6 +593,15 @@ fn draw_clips(p: &Painter, r: Rect, gui: &Gui, doc: &Document) {
         draw_pitch_curves(p, r, gui, clip, drawn);
     }
 }
+
+/// How light falls on a note, from its top (-1) to its bottom (1): what to mix in, and how much.
+const GLAZE: [(f32, Color32, f32); 5] = [
+    (-1.0, Color32::WHITE, 0.15),
+    (-0.5, Color32::WHITE, 0.7),
+    (-0.1, Color32::WHITE, 0.0),
+    (0.5, LEAF_TOP, 0.1),
+    (1.0, LEAF_TOP, 0.42),
+];
 
 /// A note as a blob: as long as the note, as thick as it is loud.
 #[allow(clippy::too_many_arguments)]
@@ -607,51 +617,57 @@ fn draw_note(p: &Painter, r: Rect, gui: &Gui, doc: &Document, clip: &Clip, drawn
     let off = (n.pitch() - doc.tonality.nearest(n.pitch())).abs() * 2.0;
     let mut color = tuning_color(off);
     if n.muted {
-        color = INK_DIM;
+        color = HISS;
     }
     let selected = gui.selection.contains(&n.id);
     let hovered = gui.hovered == Some(n.id);
     let track = &clip.source.analysis.track;
-    let fill = color.gamma_multiply(match (n.muted, selected || hovered) {
-        (true, _) => 0.25,
-        (_, true) => 0.95,
-        _ => 0.78,
-    });
-    // Unvoiced sound can't be tuned, so it's paler.
-    let pale = fill.gamma_multiply(0.45);
-
+    let opacity = match (n.muted, selected || hovered) {
+        (true, _) => 0.3,
+        (_, true) => 1.0,
+        _ => 0.93,
+    };
     let (from, to) = (a.max(r.left() - 4.0), b.min(r.right() + 4.0));
     let steps = (((to - from) / 2.0).ceil() as usize).max(2);
-    let mut mesh = Mesh::default();
+    let mut points = Vec::with_capacity((steps + 1) * GLAZE.len());
     let (mut upper, mut lower) = (Vec::with_capacity(steps + 1), Vec::with_capacity(steps + 1));
     for i in 0..=steps {
         let x = from + (to - from) * i as f32 / steps as f32;
         let out = (view.time(r, x) - clip.start_s()) * rate;
         let frame = drawn.warp.to_src(out) / track.hop as f64;
-        let level = lerp_at(&track.rms, frame) / peak * 10f32.powf(n.gain_db / 20.0);
+        let nearest = frame.round() as usize;
+        let sibilant = track.is_sibilant(nearest);
+        let gain_db = n.gain_db + if sibilant { n.sibilants_db } else { 0.0 };
+        let level = lerp_at(&track.rms, frame) / peak * 10f32.powf(gain_db / 20.0);
         // Round off the ends.
         let end = ((x - a).min(b - x) / 5.0).clamp(0.0, 1.0);
         let round = (1.0 - (1.0 - end) * (1.0 - end)).sqrt();
         let half = view.row * (0.10 + 0.52 * level.clamp(0.0, 1.5).sqrt()) * round;
-        let voiced = track.voiced.get(frame.round() as usize).copied().unwrap_or(false);
-        for y in [y - half, y + half] {
-            mesh.vertices.push(Vertex { pos: pos2(x, y), uv: WHITE_UV, color: if voiced { fill } else { pale } });
-        }
+        let (color, opacity) = match (sibilant, track.voiced.get(nearest)) {
+            (true, _) => (HISS, opacity * 0.85),
+            (_, Some(true)) => (color, opacity),
+            // Unvoiced sound can't be tuned, so it's paler.
+            _ => (color, opacity * 0.5),
+        };
+        points.extend(GLAZE.map(|(across, other, much)| (pos2(x, y + half * across), mix(color, other, much).gamma_multiply(opacity))));
         upper.push(pos2(x, y - half));
         lower.push(pos2(x, y + half));
-        if i > 0 {
-            let k = 2 * i as u32;
-            mesh.add_triangle(k - 2, k - 1, k);
-            mesh.add_triangle(k - 1, k + 1, k);
-        }
     }
+    if !n.muted {
+        let mut shadow = Mesh::default();
+        let below = upper.iter().zip(&lower).flat_map(|(a, b)| [*a, *b]).map(|q| (q + vec2(1.0, 3.0), Color32::from_black_alpha(60)));
+        add_grid(&mut shadow, 2, below);
+        p.add(Shape::mesh(shadow));
+    }
+    let mut mesh = Mesh::default();
+    add_grid(&mut mesh, GLAZE.len(), points.into_iter());
     p.add(Shape::mesh(mesh));
     // The outline also smooths the mesh's hard edges.
-    let outline = if selected { Stroke::new(1.8, INK) } else { Stroke::new(1.0, mix(color, INK, 0.25)) };
+    let outline = if selected { Stroke::new(2.4, SPROUT) } else { Stroke::new(1.0, mix(color, LEAF_TOP, 0.35)) };
     p.add(Shape::line(upper, outline));
     p.add(Shape::line(lower, outline));
     if n.is_edited() && b - a > 12.0 {
-        p.circle_filled(pos2(a + 5.0, y - view.row * 0.78), 1.8, INK);
+        bud(p, pos2(a + 3.0, y - view.row * 0.74), 10.0, SPROUT);
     }
 }
 
@@ -684,14 +700,14 @@ fn draw_pitch_curves(p: &Painter, r: Rect, gui: &Gui, clip: &Clip, drawn: &Drawn
         if gui.show_original {
             for &(a, b, edited) in notes.iter().filter(|n| n.0 < end && n.1 > start) {
                 if edited {
-                    p.add(Shape::line(points(a.max(start), b.min(end), false), Stroke::new(1.0, INK.gamma_multiply(0.35))));
+                    p.add(Shape::line(points(a.max(start), b.min(end), false), Stroke::new(1.4, SUNG.gamma_multiply(0.9))));
                 }
             }
         }
         let line = points(start, end, true);
         // A light halo keeps it readable on top of the notes.
-        p.add(Shape::line(line.clone(), Stroke::new(3.4, PAPER_ROOT.gamma_multiply(0.75))));
-        p.add(Shape::line(line, Stroke::new(1.5, INK)));
+        p.add(Shape::line(line.clone(), Stroke::new(3.8, BELL.gamma_multiply(0.85))));
+        p.add(Shape::line(line, Stroke::new(1.6, LEAF_DEEP)));
     }
 }
 
@@ -706,7 +722,7 @@ fn draw_capture(p: &Painter, r: Rect, gui: &Gui, shared: &Shared) {
         let x = gui.view.x(r, live.start_s + i as f64 * Live::STEP_S);
         if (r.left() - width..r.right()).contains(&x) {
             let half = 1.0 + peak.min(1.0).sqrt() * r.height() * 0.22;
-            p.rect_filled(Rect::from_x_y_ranges(x..=x + width, y - half..=y + half), 0.0, RECORD.gamma_multiply(0.7));
+            p.rect_filled(Rect::from_x_y_ranges(x..=x + width, y - half..=y + half), 0.0, mix(BERRY, SUN, 0.25));
         }
     }
 }
@@ -714,71 +730,73 @@ fn draw_capture(p: &Painter, r: Rect, gui: &Gui, shared: &Shared) {
 fn draw_overlays(ui: &Ui, p: &Painter, r: Rect, gui: &Gui) {
     if let Some(Gesture { action: Action::Select { .. }, start, last, .. }) = &gui.gesture {
         let area = Rect::from_two_pos(*start, *last);
-        p.rect_filled(area, 0.0, IN_TUNE.gamma_multiply(0.15));
-        p.rect_stroke(area, 0.0, Stroke::new(1.0, IN_TUNE), nih_plug_egui::egui::StrokeKind::Inside);
+        p.rect_filled(area, 0.0, SPROUT.gamma_multiply(0.12));
+        p.rect_stroke(area, 0.0, Stroke::new(1.0, SPROUT), nih_plug_egui::egui::StrokeKind::Inside);
     }
     let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|q| r.contains(*q));
     if let (Tool::Split, Some(q), Some(_)) = (gui.tool, pointer, gui.hovered) {
         let reach = gui.view.row * 1.2;
-        p.vline(q.x, q.y - reach..=q.y + reach, Stroke::new(1.5, RECORD));
+        p.vline(q.x, q.y - reach..=q.y + reach, Stroke::new(2.0, BERRY));
     }
 }
 
 fn draw_playhead(p: &Painter, r: Rect, view: &View, shared: &Shared) {
     let x = view.x(r, shared.position_s());
-    p.vline(x, r.y_range(), Stroke::new(1.4, RECORD));
+    p.vline(x, r.y_range(), Stroke::new(5.0, SUN.gamma_multiply(0.18)));
+    p.vline(x, r.y_range(), Stroke::new(1.4, SUN));
 }
 
 fn draw_ruler(ui: &Ui, areas: &Areas, gui: &Gui, shared: &Shared, times: &[GridTime]) {
     let r = areas.ruler;
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, 0.0, FRAME);
+    p.rect_filled(r, 0.0, LEAF_DEEP);
     for t in times {
         let x = gui.view.x(areas.canvas, t.at);
         if let Some(label) = &t.label {
-            p.vline(x, r.y_range(), Stroke::new(1.0, FRAME_HOVER));
-            p.text(pos2(x + 5.0, r.center().y), Align2::LEFT_CENTER, label, medium(10.5), TEXT_DIM);
+            p.vline(x, r.y_range(), Stroke::new(1.0, BAR_LINE));
+            p.text(pos2(x + 5.0, r.center().y), Align2::LEFT_CENTER, label, medium(10.5), ON_LEAF_DIM);
         }
     }
     let x = gui.view.x(areas.canvas, shared.position_s());
     let points = vec![pos2(x - 5.5, r.bottom() - 9.0), pos2(x + 5.5, r.bottom() - 9.0), pos2(x, r.bottom())];
-    p.add(Shape::convex_polygon(points, RECORD, Stroke::NONE));
+    p.add(Shape::convex_polygon(points, SUN, Stroke::NONE));
 }
 
 fn draw_keys(ui: &Ui, areas: &Areas, gui: &Gui, doc: &Document) {
     let r = areas.keys;
-    ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), areas.ruler.top()), r.right_top()), 0.0, FRAME);
+    ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), areas.ruler.top()), r.right_top()), 0.0, LEAF_DEEP);
     let p = ui.painter().with_clip_rect(r);
     let view = &gui.view;
-    p.rect_filled(r, 0.0, PAPER_ROOT);
+    p.rect_filled(r, 0.0, FRAME_LIGHT);
     let hovered = gui.hovered.and_then(|id| doc.note(id)).map(|n| n.pitch().round() as i32);
     for m in visible_rows(view, r) {
         let key = Rect::from_x_y_ranges(r.x_range(), view.y(r, m as f32 + 0.5)..=view.y(r, m as f32 - 0.5));
         let black = is_black_key(m);
         if black {
-            p.rect_filled(key.with_max_x(r.left() + KEYS_W * 0.6), 0.0, FRAME_LIFT);
+            p.rect_filled(key.with_max_x(r.left() + KEYS_W * 0.6), 0.0, LEAF_DEEP);
         } else if matches!(m.rem_euclid(12), 0 | 5) {
-            p.hline(r.x_range(), key.bottom(), Stroke::new(1.0, ROW_LINE));
+            p.hline(r.x_range(), key.bottom(), Stroke::new(1.0, FRAME_LINE));
         }
         if hovered == Some(m) {
-            p.rect_filled(key, 0.0, ACCENT.gamma_multiply(0.8));
+            p.rect_filled(key, 0.0, SPROUT);
         }
         // Every C, and more when there's room.
         let is_c = m.rem_euclid(12) == 0;
         if is_c || hovered == Some(m) || (view.row >= 14.0 && !black) {
-            let color = if is_c || hovered == Some(m) { INK } else { Color32::from_rgb(0x9a, 0xa9, 0xa2) };
+            let color = if is_c || hovered == Some(m) { TEXT } else { TEXT_DIM };
             let font = if is_c { bold(10.5) } else { medium(10.0) };
             p.text(pos2(r.right() - 6.0, key.center().y), Align2::RIGHT_CENTER, note_name(m), font, color);
         }
     }
-    p.vline(r.right(), r.y_range(), Stroke::new(1.0, BAR_LINE));
+    p.vline(r.right(), r.y_range(), Stroke::new(1.0, LEAF_DEEP));
 }
 
 /// The whole song at a glance. Click or drag to go somewhere.
 pub fn overview(ui: &mut Ui, r: Rect, canvas: Rect, gui: &mut Gui, shared: &Shared, doc: &Document) {
     let resp = ui.interact(r, ui.id().with("overview"), Sense::click_and_drag());
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, 0.0, FRAME);
+    pill(&p, r.shrink(0.5), LEAF_DEEP, LEAF_BOTTOM, LEAF_DEEP);
+    let r = r.shrink2(vec2(r.height() / 2.0, 0.0));
     let Some((start, end)) = doc.span() else { return };
     let (start, length) = (start.min(gui.view.left.max(0.0)), (end - start.min(gui.view.left.max(0.0))).max(1.0));
     let x = |t: f64| r.left() + ((t - start) / length) as f32 * r.width();
@@ -792,14 +810,14 @@ pub fn overview(ui: &mut Ui, r: Rect, canvas: Rect, gui: &mut Gui, shared: &Shar
             let to = (((i + 1) as f32 * per_px) as usize).clamp(from + 1, track.frames().max(from + 1));
             let level = track.rms.get(from..to).unwrap_or_default().iter().copied().fold(0.0, f32::max) / peak;
             let half = 0.5 + level.sqrt() * (r.height() / 2.0 - 4.0);
-            p.vline(a + i as f32 + 0.5, r.center().y - half..=r.center().y + half, Stroke::new(1.0, IN_TUNE));
+            p.vline(a + i as f32 + 0.5, r.center().y - half..=r.center().y + half, Stroke::new(1.0, mix(BELL, ACCENT, 0.35)));
         }
     }
     let width = canvas.width() as f64 / gui.view.zoom;
     let window = Rect::from_x_y_ranges(x(gui.view.left)..=x(gui.view.left + width), r.y_range()).intersect(r);
-    p.rect_filled(window, 3.0, Color32::from_white_alpha(12));
-    p.rect_stroke(window, 3.0, Stroke::new(1.0, TEXT_DIM), nih_plug_egui::egui::StrokeKind::Inside);
-    p.vline(x(shared.position_s()), r.y_range(), Stroke::new(1.0, RECORD));
+    p.rect_filled(window, 6.0, Color32::from_white_alpha(22));
+    p.rect_stroke(window, 6.0, Stroke::new(1.0, ON_LEAF_DIM), nih_plug_egui::egui::StrokeKind::Inside);
+    p.vline(x(shared.position_s()), r.y_range(), Stroke::new(1.4, SUN));
     if let Some(q) = resp.interact_pointer_pos() {
         gui.view.left = start + ((q.x - r.left()) / r.width()) as f64 * length - width / 2.0;
     }

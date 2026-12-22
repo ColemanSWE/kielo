@@ -1,10 +1,11 @@
 //! End-to-end checks on a synthetic singer: a glottal pulse train through vowel formants, with
 //! vibrato, a slide between notes, a consonant and silences.
 
-use pitch_correct::analysis::pitch;
-use pitch_correct::model::{Clip, Source};
-use pitch_correct::render::render_clip;
-use pitch_correct::theory::midi_to_hz;
+use kielo::analysis::pitch;
+use kielo::midi;
+use kielo::model::{Clip, Document, Source};
+use kielo::render::{render_clip, Warp};
+use kielo::theory::midi_to_hz;
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, OnceLock};
@@ -231,4 +232,131 @@ fn merging_everything_still_renders() {
     c.merge(&all);
     assert_eq!(c.notes.len(), 2);
     assert!(render_clip(&c)[0].iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn sibilants_have_their_own_volume() {
+    let mut c = clip();
+    let found: Vec<_> = c.notes.iter().map(|n| c.sibilants_of(n)).collect();
+    assert!(found[0].is_empty() && found[1].is_empty(), "vowels don't hiss: {found:?}");
+    let &[(a, b)] = &found[2][..] else { panic!("one \"s\", not {:?}", found[2]) };
+    assert!(a.abs_diff(420) <= 3 && b.abs_diff(440) <= 3, "should be 2.1 to 2.2 s: {a} to {b}");
+
+    c.notes[2].sibilants_db = -12.0;
+    let out = &render_clip(&c)[0];
+    let src = &c.source.channels[0];
+    let change = 20.0 * (rms(out, 2.125, 2.175) / rms(src, 2.125, 2.175)).log10();
+    assert!((change + 12.0).abs() < 0.2, "{change} dB");
+    let vowel = (2.25 * SR) as usize..(3.0 * SR) as usize;
+    assert!(out[vowel.clone()].iter().zip(&src[vowel]).all(|(a, b)| (a - b).abs() < 1e-5));
+}
+
+#[test]
+fn stretching_leaves_sibilants_alone() {
+    for end in [2.6f32, 3.3] {
+        let mut c = clip();
+        let from = c.notes.clone();
+        c.move_edge(&from, from[2].id, true, (end * SR) as i64);
+        let (_, b) = c.sibilants_of(&c.notes[2])[0];
+        let hiss_end = (b * 240) as f64;
+        assert!((Warp::new(&c).to_out(hiss_end) - hiss_end).abs() < 0.005 * SR as f64);
+        let out = &render_clip(&c)[0];
+        assert!((pitch_of(out, 2.35, end - 0.1) - 55.0).abs() < 0.15);
+        let change = 20.0 * (rms(out, 2.11, 2.19) / rms(&c.source.channels[0], 2.11, 2.19)).log10();
+        assert!(change.abs() < 1.0, "{change} dB");
+    }
+}
+
+#[test]
+fn pasted_notes_sound_the_same() {
+    let original = clip();
+    let mut doc = Document { clips: vec![original.clone()], ..Default::default() };
+    let copied = doc.copy(&HashSet::from([original.notes[2].id])).unwrap();
+    let new = doc.paste(&copied, 5.0);
+    let pasted = doc.clips.last().unwrap();
+    assert!(new.contains(&pasted.notes[0].id));
+    let onset = pasted.onset_s(&pasted.notes[0], &Warp::new(pasted));
+    assert!((onset - 5.0).abs() < 1e-3, "the vowel is on the spot, not the \"s\": {onset}");
+    // Sample for sample, except for the short fades at the ends.
+    let out = &render_clip(pasted)[0];
+    let (n, from) = (&pasted.notes[0], &original.notes[2]);
+    let src = &original.source.channels[0][from.start..from.end];
+    let fade = (0.004 * SR) as usize;
+    let worst = (fade..src.len() - fade).map(|i| (out[n.start + i] - src[i]).abs()).fold(0.0, f32::max);
+    assert!(worst < 1e-5, "differs by {worst}");
+}
+
+#[test]
+fn pasting_keeps_edits_and_cuts_into_what_was_there() {
+    // The middle of a phrase, transposed and stretched.
+    let mut original = clip();
+    let from = original.notes.clone();
+    original.move_edge(&from, from[1].id, true, (2.0 * SR) as i64);
+    original.notes[1].shift = 3.0;
+    let mut doc = Document { clips: vec![original.clone()], ..Default::default() };
+    let copied = doc.copy(&HashSet::from([from[1].id])).unwrap();
+    let new = doc.paste(&copied, 0.4);
+    assert_eq!(doc.clips.len(), 3, "before, pasted, after");
+    let pasted = doc.clips.iter().find(|c| c.notes.iter().any(|n| new.contains(&n.id))).unwrap();
+    let out = &render_clip(pasted)[0];
+    let at = pasted.notes[0].out_start as f32 / SR;
+    assert!((pitch_of(out, at + 0.2, at + 0.9) - 62.8).abs() < 0.15);
+    let peak = |a: &[f32]| a.iter().fold(0.0f32, |m, x| if x.is_finite() { m.max(x.abs()) } else { f32::INFINITY });
+    for c in &doc.clips {
+        let out = render_clip(c);
+        assert_eq!(out[0].len(), c.source.len());
+        let (got, was) = (peak(&out[0]), peak(&c.source.channels[0]));
+        assert!(got < 1.3 * was, "peak {got}, recorded {was}");
+    }
+    // What's left of the old recording still sounds as it did.
+    let rest = doc.clips.last().unwrap();
+    let (out, at) = (&render_clip(rest)[0], rest.start as usize);
+    let part = (2.05 * SR) as usize..(3.0 * SR) as usize;
+    assert!(part.clone().all(|i| (out[i - at] - original.source.channels[0][i]).abs() < 1e-5));
+}
+
+/// (tick, status, key) of the messages in a MIDI file's track.
+fn midi_events(file: &[u8]) -> Vec<(u32, u8, u8)> {
+    assert_eq!(&file[..14], b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0");
+    assert_eq!(&file[14..18], b"MTrk");
+    let length = u32::from_be_bytes(file[18..22].try_into().unwrap()) as usize;
+    let mut rest = &file[22..];
+    assert_eq!(rest.len(), length);
+    let (mut now, mut out) = (0, Vec::new());
+    while !rest.is_empty() {
+        let mut delta = 0;
+        loop {
+            delta = delta << 7 | (rest[0] & 0x7f) as u32;
+            rest = &rest[1..];
+            if rest.as_ptr() == file.as_ptr() || file[file.len() - rest.len() - 1] & 0x80 == 0 {
+                break;
+            }
+        }
+        now += delta;
+        let size = if rest[0] == 0xff { 3 + rest[2] as usize } else { 3 };
+        out.push((now, rest[0], rest[1]));
+        rest = &rest[size..];
+    }
+    out
+}
+
+#[test]
+fn midi_file_has_the_edited_notes() {
+    let mut c = clip();
+    c.notes[0].shift = 2.0;
+    let frames = c.frames_of(&c.notes[1]).len();
+    // Drawn a fifth above where it was sung.
+    c.notes[1].pen = vec![Some(7.0); frames];
+    let doc = Document { clips: vec![c], ..Default::default() };
+    // 120 BPM with the first beat at 0.1 s: 960 ticks a second.
+    let events = midi_events(&midi::file(&doc, 120.0, 0.1));
+    let want = [(0, 0xff, 0x51), (192, 0x90, 59), (864, 0x80, 59), (864, 0x90, 67), (1536, 0x80, 67), (2016, 0x90, 55), (2784, 0x80, 55)];
+    assert_eq!(events.len(), want.len() + 1, "{events:?}");
+    for (got, want) in events.iter().zip(want) {
+        assert!((got.1, got.2) == (want.1, want.2) && got.0.abs_diff(want.0) < 30, "{got:?} should be {want:?}");
+    }
+    assert_eq!((events[7].1, events[7].2), (0xff, 0x2f));
+    let mut muted = doc.clone();
+    muted.clips[0].notes.iter_mut().for_each(|n| n.muted = true);
+    assert_eq!(midi_events(&midi::file(&muted, 120.0, 0.1)).len(), 2);
 }

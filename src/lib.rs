@@ -9,6 +9,7 @@ pub mod codec;
 mod editor;
 pub mod engine;
 pub mod io;
+pub mod midi;
 pub mod model;
 mod params;
 pub mod render;
@@ -18,20 +19,20 @@ pub mod theory;
 pub mod worker;
 
 use engine::{Engine, Host};
-use params::PitchCorrectParams;
+use params::KieloParams;
 use worker::Worker;
 
 #[derive(Default)]
-pub struct PitchCorrect {
-    params: Arc<PitchCorrectParams>,
+pub struct Kielo {
+    params: Arc<KieloParams>,
     /// Both exist once the host has told us the sample rate.
     engine: Option<Engine>,
     worker: Option<Worker>,
     offline: bool,
 }
 
-impl Plugin for PitchCorrect {
-    const NAME: &'static str = "Pitch Correct";
+impl Plugin for Kielo {
+    const NAME: &'static str = "Kielo";
     const VENDOR: &'static str = "ColemanSWE";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
@@ -114,8 +115,8 @@ impl Plugin for PitchCorrect {
     }
 }
 
-impl ClapPlugin for PitchCorrect {
-    const CLAP_ID: &'static str = "com.colemanswe.pitch-correct";
+impl ClapPlugin for Kielo {
+    const CLAP_ID: &'static str = "com.colemanswe.kielo";
     const CLAP_DESCRIPTION: Option<&'static str> = Some("Correct a vocal's pitch by hand on a piano roll");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
@@ -123,10 +124,10 @@ impl ClapPlugin for PitchCorrect {
         &[ClapFeature::AudioEffect, ClapFeature::Stereo, ClapFeature::Mono, ClapFeature::PitchCorrection];
 }
 
-impl Vst3Plugin for PitchCorrect {
-    const VST3_CLASS_ID: [u8; 16] = *b"PitchCorrectRoll";
+impl Vst3Plugin for Kielo {
+    const VST3_CLASS_ID: [u8; 16] = *b"KieloVocalEditor";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::PitchShift];
 }
 
-nih_export_clap!(PitchCorrect);
-nih_export_vst3!(PitchCorrect);
+nih_export_clap!(Kielo);
+nih_export_vst3!(Kielo);

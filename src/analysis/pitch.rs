@@ -9,6 +9,7 @@
 use crate::theory::hz_to_midi;
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub const MIN_HZ: f32 = 60.0;
@@ -29,6 +30,11 @@ const OCTAVE_JUMP_COST: f32 = 0.45;
 const VOICING_CHANGE_COST: f32 = 0.14;
 /// Shorter voiced stretches are clicks and noise.
 const MIN_VOICED_FRAMES: usize = 6;
+/// Vowels have most of their energy below this, sibilants above.
+const SIBILANT_HZ: f32 = 3_000.0;
+/// Hiss quieter than this, relative to the loudest frame, is just breath or noise.
+const SIBILANT_LEVEL: f32 = 0.02;
+const MIN_SIBILANT_FRAMES: usize = 4;
 
 /// Pitch and loudness over time. Frame `i` describes the audio around sample `i * hop`.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +44,8 @@ pub struct PitchTrack {
     pub midi: Vec<f32>,
     pub voiced: Vec<bool>,
     pub rms: Vec<f32>,
+    /// Hissing consonants: "s", "sh", "ch" and the like.
+    pub sibilant: Vec<bool>,
 }
 
 impl PitchTrack {
@@ -53,6 +61,27 @@ impl PitchTrack {
     /// Pitch at a sample position.
     pub fn midi_at(&self, sample: f64) -> f32 {
         lerp_at(&self.midi, sample / self.hop as f64)
+    }
+
+    pub fn is_sibilant(&self, frame: usize) -> bool {
+        self.sibilant.get(frame).copied().unwrap_or(false)
+    }
+
+    /// The track of a part of the audio (in samples) with silence around it.
+    pub fn cut(&self, part: Range<usize>, before: usize, after: usize) -> Self {
+        let hop = self.hop;
+        debug_assert_eq!((part.start + hop - before % hop) % hop, 0);
+        let mut out = Self { hop, ..Default::default() };
+        for f in 0..(before + part.len() + after) / hop + 1 {
+            let at = (f * hop + part.start).saturating_sub(before);
+            let inside = f * hop >= before && at < part.end;
+            let from = (at.clamp(part.start, part.end) / hop).min(self.frames() - 1);
+            out.midi.push(self.midi[from]);
+            out.voiced.push(inside && self.voiced[from]);
+            out.rms.push(if inside { self.rms[from] } else { 0.0 });
+            out.sibilant.push(inside && self.is_sibilant(from));
+        }
+        out
     }
 
     /// Voiced stretches as frame ranges.
@@ -209,9 +238,9 @@ impl Frame {
     }
 }
 
-/// Second-order high-pass at 50 Hz: rumble and DC would look like low pitches.
-fn high_pass(audio: &[f32], sample_rate: f32) -> Vec<f32> {
-    let w = std::f32::consts::TAU * 50.0 / sample_rate;
+/// Second-order high-pass.
+fn high_pass(audio: &[f32], sample_rate: f32, hz: f32) -> Vec<f32> {
+    let w = std::f32::consts::TAU * hz / sample_rate;
     let (sin, cos) = w.sin_cos();
     let alpha = sin / std::f32::consts::SQRT_2;
     let a0 = 1.0 + alpha;
@@ -232,7 +261,8 @@ fn high_pass(audio: &[f32], sample_rate: f32) -> Vec<f32> {
 pub fn track(audio: &[f32], sample_rate: f32) -> PitchTrack {
     let hop = (HOP_S * sample_rate).round() as usize;
     let count = audio.len() / hop + 1;
-    let audio = high_pass(audio, sample_rate);
+    // Rumble and DC would look like low pitches.
+    let audio = high_pass(audio, sample_rate, 50.0);
 
     // Frames are independent, so spread them over the cores.
     let mut frames = vec![Frame { rms: 0.0, candidates: Default::default(), count: 0 }; count];
@@ -266,7 +296,39 @@ pub fn track(audio: &[f32], sample_rate: f32) -> PitchTrack {
     }
     let mut midi: Vec<f32> = hz.iter().map(|&h| if h > 0.0 { hz_to_midi(h) } else { 0.0 }).collect();
     fill_unvoiced(&mut midi, &voiced);
-    PitchTrack { hop, midi, voiced, rms: frames.iter().map(|f| f.rms).collect() }
+    let sibilant = find_sibilants(&audio, &voiced, hop, sample_rate);
+    PitchTrack { hop, midi, voiced, rms: frames.iter().map(|f| f.rms).collect(), sibilant }
+}
+
+/// Frames that are mostly hiss: what they have above [`SIBILANT_HZ`] outweighs everything below.
+fn find_sibilants(audio: &[f32], voiced: &[bool], hop: usize, sample_rate: f32) -> Vec<bool> {
+    let bright = high_pass(audio, sample_rate, SIBILANT_HZ);
+    // Shorter windows than the pitch needs, to find the edges.
+    let energy = |x: &[f32], f: usize| {
+        let window = &x[(f * hop).saturating_sub(hop).min(x.len())..(f * hop + hop).min(x.len())];
+        window.iter().map(|s| s * s).sum::<f32>() / window.len().max(1) as f32
+    };
+    let total: Vec<f32> = (0..voiced.len()).map(|f| energy(audio, f)).collect();
+    let floor = total.iter().copied().fold(1e-8, f32::max) * SIBILANT_LEVEL * SIBILANT_LEVEL;
+    let mut out: Vec<bool> = (0..voiced.len())
+        .map(|f| {
+            // The pitch window reaches past the vowel's end, so "voiced" is a little too generous.
+            let share = if voiced[f] { 0.8 } else { 0.5 };
+            total[f] > floor && energy(&bright, f) > share * total[f]
+        })
+        .collect();
+    let gaps: Vec<bool> = out.iter().map(|s| !s).collect();
+    for (a, b) in runs(&gaps) {
+        if a > 0 && b < out.len() && b - a <= 2 {
+            out[a..b].fill(true);
+        }
+    }
+    for (a, b) in runs(&out) {
+        if b - a < MIN_SIBILANT_FRAMES {
+            out[a..b].fill(false);
+        }
+    }
+    out
 }
 
 /// Viterbi search over the candidates of all frames.

@@ -1,5 +1,6 @@
 //! WAV files in and out.
 
+use crate::midi;
 use crate::model::{Clip, Document, Source};
 use crate::render::render_clip;
 use crate::shared::Shared;
@@ -58,6 +59,15 @@ pub fn import(shared: &Shared, path: &Path, start_s: f64) {
 pub fn export(shared: &Shared, doc: &Document, path: &Path) {
     let Some((channels, rate)) = mix_down(doc) else { return };
     match write_wav(path, &channels, rate) {
+        Ok(()) => shared.notify(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy())),
+        Err(e) => shared.notify(format!("Couldn't save: {e}")),
+    }
+}
+
+/// Write the edited notes as a MIDI file that lines up with the start of the song.
+pub fn export_midi(shared: &Shared, doc: &Document, path: &Path) {
+    let file = midi::file(doc, shared.tempo.load(), shared.first_beat.load());
+    match std::fs::write(path, file) {
         Ok(()) => shared.notify(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy())),
         Err(e) => shared.notify(format!("Couldn't save: {e}")),
     }

@@ -1,4 +1,6 @@
-# Pitch Correct
+# Kielo
+
+![Kielo's window: white notes on a leaf-green piano roll, turning red where they're off pitch](docs/screenshot.png)
 
 A vocal editor plugin (VST3 / CLAP) written in Rust with [nih-plug](https://github.com/robbert-vdh/nih-plug).
 It turns a sung vocal into notes on a piano roll. You drag them, draw over them, stretch them and split them, and
@@ -11,7 +13,8 @@ hear the result in time with your song. It's meant for one voice at a time, with
    notes at its place in the song. Capturing again only replaces the part you play.
 3. Edit. While the song plays, the edited vocal replaces the live one. **Original** compares the two.
 
-You can also press **Open** to load a WAV file at the playhead, and **Save WAV** to export the result.
+You can also press **Open** to load a WAV file at the playhead, and save the result as a **WAV**, or its notes as **MIDI**
+to double the vocal with an instrument. Put the MIDI file at the very start of the song and it lines up.
 
 | Tool          | What it does                                                                                  |
 | ------------- | --------------------------------------------------------------------------------------------- |
@@ -28,12 +31,23 @@ them, **Correct** pulls all or just the selected notes to the scale: **Strength*
 drift it takes out. Set the **Key** first, or press **Find key** for a guess. A minor song may come up as its
 relative major, which has the same notes.
 
+**Quantize** moves all or just the selected notes to the beat, by the same **Strength**. It's the vowel that lands on
+the beat, with the consonant before it, as singers do it. Quick notes that share a beat keep their spacing.
+
+**Sibilants** turns the "s", "sh" and "ch" sounds in a note up or down. They're the grey parts of the notes. They keep
+their length when you stretch a note, and Formant leaves them alone.
+
+**Copy** takes the selected notes with their sound and edits, and **Paste** puts them at the playhead, in place of
+what's there. The first vowel lands on the playhead.
+
 | Keys                          |                                            |
 | ----------------------------- | ------------------------------------------ |
 | Space                         | Listen without the DAW playing             |
 | Ctrl+Z / Ctrl+Y               | Undo / redo                                |
 | Up / Down                     | A semitone (Shift: octave, Alt: 10 cents)  |
 | M / J                         | Mute / join                                |
+| Q                             | Quantize                                   |
+| Ctrl+C / Ctrl+V               | Copy / paste at the playhead               |
 | Ctrl+A / Esc                  | Select all / none                          |
 | F                             | Fit the vocal in the window                |
 | Wheel, Shift+wheel            | Scroll up and down, sideways               |
@@ -45,6 +59,8 @@ relative major, which has the same notes.
 - The captured vocal belongs to a place in the song. If you move the clip in the playlist or change the tempo,
   capture it again.
 - The recording is saved inside the project, losslessly compressed: 14 MB for a minute of the stereo vocal I tried.
+- Pasted notes are recordings too, so they add to that.
+- Quantize and MIDI go by the song's current tempo. They don't follow tempo changes within the song.
 - The plugin adds no latency.
 
 ## How it works
@@ -60,18 +76,27 @@ relative major, which has the same notes.
 ## Building
 
 ```sh
-cargo xtask bundle pitch_correct --release      # -> target/bundled/Pitch Correct.{clap,vst3}
-cargo test                                      # analysis, rendering, fake host and editor tests
-cargo test --release --test no_alloc            # the audio thread doesn't allocate
-cargo run --features standalone --bin pitch_correct_standalone -- --backend dummy
+cargo xtask bundle kielo --release      # -> target/bundled/Kielo.{clap,vst3}
+cargo test                              # analysis, rendering, fake host and editor tests
+cargo test --release --test no_alloc    # the audio thread doesn't allocate
+cargo run --features standalone --bin kielo_standalone -- --backend dummy
 cargo run --release --example offline -- in.wav out.wav 9 1 1 0.5
 ```
 
 The offline example corrects a WAV file to a key (0-11, C = 0) and scale (0 chromatic, 1 major, 2 minor, then as in the menu), with a strength and
 steadiness from 0 to 1. It prints the notes and how much of the result landed on pitch.
 
-Set `PITCH_CORRECT_OPEN=vocal.wav` to start the standalone with a file loaded. In debug builds,
-`PITCH_CORRECT_PREVIEW=1` adds some sample edits for screenshots.
+Set `KIELO_OPEN=vocal.wav` to start the standalone with a file loaded. In debug builds,
+`KIELO_PREVIEW=1` adds some sample edits for screenshots.
 
-The UI typeface is [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans), bundled under the SIL Open Font
-License 1.1 (`assets/fonts/OFL.txt`).
+`cargo test --lib shots -- --ignored` draws pictures of the editor to `target/shots`, without opening a window.
+
+## The look
+
+*Kielo* is Finnish for lily of the valley. Notes are its white bells, and ripen through amber to its red berries the
+further they are from the scale. A small leaf marks the ones you've edited. The bell beside the selected note's name
+leans the way the note is off, and hangs straight when it's in tune.
+
+The typefaces are [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans) and
+[Instrument Serif](https://github.com/Instrument/instrument-serif), bundled under the SIL Open Font License 1.1
+(`assets/fonts/OFL.txt` and `assets/fonts/InstrumentSerif-OFL.txt`).

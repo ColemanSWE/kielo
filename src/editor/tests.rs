@@ -8,10 +8,13 @@ use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput};
 
 const SR: f32 = 48_000.0;
 
-struct Bench {
-    ctx: egui::Context,
-    gui: Gui,
-    params: PitchCorrectParams,
+pub struct Bench {
+    pub ctx: egui::Context,
+    pub gui: Gui,
+    pub params: KieloParams,
+    /// What was drawn last, for [`shots`].
+    pub shapes: Vec<egui::epaint::ClippedShape>,
+    pub textures: shots::Textures,
     time: f64,
     modifiers: Modifiers,
     bypass_switches: usize,
@@ -35,24 +38,38 @@ fn recording() -> Clip {
 
 impl Bench {
     fn new() -> Self {
-        let params = PitchCorrectParams::default();
-        params.shared.add_clip(recording());
-        let ctx = egui::Context::default();
-        install_fonts(&ctx);
-        let mut bench =
-            Self { ctx, gui: Gui::default(), params, time: 0.0, modifiers: Modifiers::NONE, bypass_switches: 0 };
-        // egui goes by where things were in the frame before.
+        let mut bench = Self::empty();
+        bench.params.shared.add_clip(recording());
         bench.step(vec![]);
         bench.step(vec![]);
         assert_eq!(bench.pitches().len(), 2);
         bench
     }
 
-    fn screen() -> Rect {
+    pub fn empty() -> Self {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let mut bench = Self {
+            ctx,
+            gui: Gui::default(),
+            params: KieloParams::default(),
+            shapes: vec![],
+            textures: Default::default(),
+            time: 0.0,
+            modifiers: Modifiers::NONE,
+            bypass_switches: 0,
+        };
+        // egui goes by where things were in the frame before.
+        bench.step(vec![]);
+        bench.step(vec![]);
+        bench
+    }
+
+    pub fn screen() -> Rect {
         Rect::from_min_size(Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32))
     }
 
-    fn step(&mut self, events: Vec<Event>) {
+    pub fn step(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
         let input = RawInput {
             screen_rect: Some(Self::screen()),
@@ -62,13 +79,15 @@ impl Bench {
             ..Default::default()
         };
         let mut switched = false;
-        let _ = self.ctx.clone().run(input, |ctx| {
+        let output = self.ctx.clone().run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Self::screen()));
                 ui.set_clip_rect(Self::screen());
                 switched |= frame(&mut ui, &mut self.gui, &self.params);
             });
         });
+        self.textures.update(&output.textures_delta);
+        self.shapes = output.shapes;
         self.bypass_switches += switched as usize;
     }
 
@@ -86,7 +105,7 @@ impl Bench {
         self.step(vec![]);
     }
 
-    fn click(&mut self, at: Pos2) {
+    pub fn click(&mut self, at: Pos2) {
         self.step(vec![Event::PointerMoved(at)]);
         self.step(vec![self.button(at, true)]);
         self.step(vec![self.button(at, false)]);
@@ -95,7 +114,7 @@ impl Bench {
         self.step(vec![]);
     }
 
-    fn key(&mut self, key: Key) {
+    pub fn key(&mut self, key: Key) {
         let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: self.modifiers };
         self.step(vec![event]);
     }
@@ -109,7 +128,7 @@ impl Bench {
     }
 
     /// Screen position of a spot on a note: `along` from 0 (start) to 1 (end).
-    fn on_note(&self, i: usize, along: f32) -> Pos2 {
+    pub fn on_note(&self, i: usize, along: f32) -> Pos2 {
         let n = &self.notes()[i];
         let canvas = Layout::new(Self::screen()).roll.canvas;
         let t = (n.out_start as f64 + n.out_len() as f64 * along as f64) / SR as f64;
@@ -251,8 +270,59 @@ fn amount_tools_and_inspector() {
 fn correct_all_button() {
     let mut b = Bench::new();
     let inspector = Layout::new(Bench::screen()).inspector;
-    b.click(pos2(inspector.right() - 100.0, inspector.bottom() - 26.0));
+    b.click(pos2(inspector.right() - 100.0, inspector.top() + 69.0));
     assert_eq!(b.pitches(), [60.0, 64.0]);
+}
+
+/// When the notes are heard to start, in seconds.
+fn onsets(b: &Bench) -> Vec<f64> {
+    let session = b.params.shared.session();
+    session.doc.notes_with_clips().map(|(c, n)| c.onset_s(n, &crate::render::Warp::new(c))).collect()
+}
+
+#[test]
+fn quantizing() {
+    let mut b = Bench::new();
+    b.params.shared.tempo.store(100.0);
+    b.params.shared.first_beat.store(0.02);
+    let before = b.notes();
+    // An eighth note is 0.3 s, so the notes (at 0.3 and 1.4) belong on 0.32 and 1.52.
+    let inspector = Layout::new(Bench::screen()).inspector;
+    if STANDALONE {
+        return;
+    }
+    b.click(pos2(inspector.right() - 60.0, inspector.top() + 107.0));
+    for (got, want) in onsets(&b).iter().zip([0.32, 1.52]) {
+        assert!((got - want).abs() < 0.002, "{got} instead of {want}");
+    }
+    b.undo();
+    assert_eq!(b.notes(), before);
+    // The key does the same, and only to the selected note.
+    b.gui.selection = HashSet::from([before[1].id]);
+    b.gui.strength = 0.5;
+    b.key(Key::Q);
+    assert_eq!(b.notes()[0], before[0]);
+    assert!((onsets(&b)[1] - (1.52 + 1.4) / 2.0).abs() < 0.02, "{:?}", onsets(&b));
+}
+
+#[test]
+fn copying_and_pasting() {
+    let mut b = Bench::new();
+    let before = b.notes();
+    b.modifiers = Modifiers::COMMAND;
+    b.key(Key::V);
+    assert_eq!(b.notes(), before, "nothing to paste yet");
+    b.gui.selection = HashSet::from([before[1].id]);
+    b.key(Key::C);
+    b.params.shared.position.store((4.0 * SR) as i64, SeqCst);
+    b.key(Key::V);
+    let after = b.notes();
+    assert_eq!(after.len(), 3);
+    assert_eq!(b.gui.selection, HashSet::from([after[2].id]));
+    assert!((onsets(&b)[2] - 4.0).abs() < 0.001);
+    assert_eq!(after[2].center, before[1].center);
+    b.undo();
+    assert_eq!(b.notes(), before);
 }
 
 #[test]
@@ -263,7 +333,7 @@ fn playing_and_comparing() {
     b.key(Key::Space);
     assert!(!b.params.shared.audition.load(SeqCst));
     // "Original" must not be switched while the session is locked: the host may save right then.
-    b.click(pos2(330.0, 21.0));
+    b.click(pos2(504.0, 22.0));
     assert_eq!(b.bypass_switches, 1);
 }
 

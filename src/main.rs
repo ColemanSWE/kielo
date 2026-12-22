@@ -1,6 +1,6 @@
 use nih_plug::prelude::*;
-use pitch_correct::PitchCorrect;
+use kielo::Kielo;
 
 fn main() {
-    nih_export_standalone::<PitchCorrect>();
+    nih_export_standalone::<Kielo>();
 }

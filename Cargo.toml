@@ -2,7 +2,7 @@
 members = ["xtask"]
 
 [package]
-name = "pitch_correct"
+name = "kielo"
 version = "0.1.0"
 edition = "2021"
 description = "A vocal pitch editor: correct notes by hand on a piano roll"
@@ -13,11 +13,11 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [features]
-# `cargo run --features standalone --bin pitch_correct_standalone` opens the editor as a desktop app.
+# `cargo run --features standalone --bin kielo_standalone` opens the editor as a desktop app.
 standalone = ["nih_plug/standalone"]
 
 [[bin]]
-name = "pitch_correct_standalone"
+name = "kielo_standalone"
 path = "src/main.rs"
 required-features = ["standalone"]
 

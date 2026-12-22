@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 /// Parameter IDs are what hosts save in projects. Never change them once the plugin has been used.
 #[derive(Params)]
-pub struct PitchCorrectParams {
+pub struct KieloParams {
     #[persist = "editor-state"]
     pub editor_state: Arc<EguiState>,
 
@@ -18,7 +18,7 @@ pub struct PitchCorrectParams {
     pub bypass: BoolParam,
 }
 
-impl Default for PitchCorrectParams {
+impl Default for KieloParams {
     fn default() -> Self {
         Self {
             editor_state: crate::editor::default_state(),

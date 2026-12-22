@@ -2,11 +2,11 @@
 //!
 //! cargo run --release --example offline -- in.wav out.wav [key 0-11] [scale 0-12] [strength] [steady]
 
-use pitch_correct::analysis::notes::center;
-use pitch_correct::io::{read_wav, write_wav};
-use pitch_correct::model::{Clip, Document, Source};
-use pitch_correct::render::render_clip;
-use pitch_correct::theory::{note_name, Scale, Tonality};
+use kielo::analysis::notes::center;
+use kielo::io::{read_wav, write_wav};
+use kielo::model::{Clip, Document, Source};
+use kielo::render::render_clip;
+use kielo::theory::{note_name, Scale, Tonality};
 use std::sync::Arc;
 use std::time::Instant;
 

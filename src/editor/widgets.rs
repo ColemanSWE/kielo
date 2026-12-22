@@ -1,8 +1,9 @@
 //! The few controls the editor needs, drawn straight onto given rectangles.
 
+use super::flora::pill;
 use super::style::*;
 use nih_plug_egui::egui::{
-    pos2, vec2, Align2, Color32, CursorIcon, FontId, Pos2, Rect, Response, Sense, Stroke, Ui,
+    pos2, vec2, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui,
 };
 
 pub const HEIGHT: f32 = 28.0;
@@ -21,6 +22,8 @@ pub enum Look {
     Plain,
     /// Switched on.
     On(Color32),
+    /// Just the text, as part of something else.
+    Bare,
     /// Can't be used now.
     Off,
 }
@@ -55,10 +58,33 @@ impl Row<'_> {
         let r = self.take(text_w + 12.0 + 2.0 * PAD);
         let resp = button(self.ui, r, "", look);
         let color = foreground(look, resp.hovered());
-        let icon_color = if icon == Icon::Dot && look == Look::Plain { RECORD } else { color };
+        let icon_color = if icon == Icon::Dot && look == Look::Plain { BERRY } else { color };
         icon.draw(self.ui, pos2(r.left() + PAD + 6.0, r.center().y), icon_color);
         self.ui.painter().text(pos2(r.right() - PAD, r.center().y), Align2::RIGHT_CENTER, text, bold(12.0), color);
         resp
+    }
+
+    /// A switch with a lamp that's lit when it's on.
+    pub fn toggle(&mut self, text: &str, on: bool) -> Response {
+        self.icon_button(Icon::Lamp(on), text, Look::Plain)
+    }
+
+    /// Choices side by side, of which one is on. Each comes with a tooltip. Returns the one that
+    /// was clicked.
+    pub fn choice(&mut self, items: &[(&str, String)], on: usize) -> Option<usize> {
+        let widths: Vec<f32> = items.iter().map(|i| text_width(self.ui, i.0, bold(12.0)) + 2.0 * PAD).collect();
+        let r = self.take(widths.iter().sum());
+        well(self.ui.painter(), r);
+        let (mut x, mut clicked) = (r.left(), None);
+        for (i, ((text, tip), width)) in items.iter().zip(widths).enumerate() {
+            let part = Rect::from_min_size(pos2(x, r.top()), vec2(width, HEIGHT));
+            let look = if i == on { Look::On(ACCENT) } else { Look::Bare };
+            if button(self.ui, part, text, look).on_hover_text(tip).clicked() {
+                clicked = Some(i);
+            }
+            x += width;
+        }
+        clicked
     }
 
     /// `‹ value ›`. Returns which way it was stepped, by clicking a side or scrolling over it.
@@ -66,7 +92,7 @@ impl Row<'_> {
         let r = self.take(width);
         let resp = self.ui.interact(r, self.ui.id().with(id), Sense::click());
         let painter = self.ui.painter();
-        painter.rect_filled(r, 6.0, if resp.hovered() { FRAME_HOVER } else { FRAME_LIFT });
+        well(painter, r);
         painter.text(r.center(), Align2::CENTER_CENTER, text, bold(12.0), TEXT);
         let right = resp.hover_pos().is_some_and(|p| p.x > r.center().x);
         for (dir, x) in [(-1.0, r.left() + 11.0), (1.0, r.right() - 11.0)] {
@@ -104,6 +130,7 @@ pub fn wheel_steps(ui: &Ui) -> i32 {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Dot,
+    Lamp(bool),
     Play,
     Stop,
     Undo,
@@ -117,6 +144,14 @@ impl Icon {
         match self {
             Icon::Dot => {
                 p.circle_filled(c, 5.0, color);
+            }
+            Icon::Lamp(false) => {
+                p.circle(c, 4.0, GROOVE, Stroke::new(1.0, FRAME_LINE));
+            }
+            Icon::Lamp(true) => {
+                p.circle_filled(c, 6.5, SPROUT.gamma_multiply(0.45));
+                p.circle(c, 4.0, mix(SPROUT, ACCENT, 0.35), Stroke::new(1.0, ACCENT));
+                p.circle_filled(c - vec2(1.0, 1.3), 1.4, Color32::from_white_alpha(210));
             }
             Icon::Play => {
                 let points = vec![c + vec2(-4.0, -5.5), c + vec2(6.0, 0.0), c + vec2(-4.0, 5.5)];
@@ -149,10 +184,17 @@ pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
 fn foreground(look: Look, hovered: bool) -> Color32 {
     match look {
         Look::Off => TEXT_OFF,
-        Look::On(_) => INK,
-        Look::Plain if hovered => Color32::WHITE,
+        Look::On(_) => Color32::WHITE,
+        Look::Plain | Look::Bare if hovered => ACCENT,
         Look::Plain => TEXT,
+        Look::Bare => TEXT_DIM,
     }
+}
+
+/// Something to put things in: a pill pressed into the frame.
+fn well(p: &Painter, r: Rect) {
+    pill(p, r.translate(vec2(0.0, 1.0)), Color32::WHITE, Color32::WHITE, Color32::WHITE);
+    pill(p, r, GROOVE, mix(GROOVE, FRAME, 0.75), FRAME_LINE);
 }
 
 pub fn button(ui: &mut Ui, r: Rect, text: &str, look: Look) -> Response {
@@ -161,13 +203,25 @@ pub fn button(ui: &mut Ui, r: Rect, text: &str, look: Look) -> Response {
     let sense = if look == Look::Off { Sense::hover() } else { Sense::click() };
     let resp = ui.interact(r, id, sense);
     let hovered = resp.hovered() && look != Look::Off;
-    let fill = match look {
-        Look::On(c) => mix(c, Color32::WHITE, if hovered { 0.2 } else { 0.0 }),
-        _ if hovered => FRAME_HOVER,
-        _ => FRAME_LIFT,
-    };
-    ui.painter().rect_filled(r, 6.0, fill);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, text, bold(12.0), foreground(look, hovered));
+    let pressed = resp.is_pointer_button_down_on();
+    let p = ui.painter();
+    match look {
+        Look::On(c) => {
+            let c = if pressed { mix(c, LEAF_DEEP, 0.2) } else { mix(c, Color32::WHITE, if hovered { 0.08 } else { 0.0 }) };
+            pill(p, r, mix(c, Color32::WHITE, 0.12), c, mix(c, LEAF_DEEP, 0.4));
+            // Light from above, as on glass.
+            let gloss = Rect::from_min_max(r.min + vec2(5.0, 2.0), pos2(r.right() - 5.0, r.top() + r.height() * 0.42));
+            pill(p, gloss, Color32::from_white_alpha(46), Color32::from_white_alpha(8), Color32::TRANSPARENT);
+        }
+        Look::Plain => {
+            pill(p, r.translate(vec2(0.0, 1.5)), FRAME_LINE, FRAME_LINE, FRAME_LINE.gamma_multiply(0.6));
+            let (top, bottom) = if pressed { (GROOVE, FRAME) } else { (Color32::WHITE, if hovered { FRAME_LIGHT } else { FRAME_SHADE }) };
+            pill(p, r, top, bottom, if hovered { ACCENT } else { FRAME_LINE });
+        }
+        Look::Off => pill(p, r, FRAME, FRAME, FRAME_SHADE),
+        Look::Bare => {}
+    }
+    p.text(r.center(), Align2::CENTER_CENTER, text, bold(12.0), foreground(look, hovered));
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -199,14 +253,25 @@ pub fn slider(ui: &mut Ui, r: Rect, s: Slider) -> (Option<f32>, Response) {
     painter.text(r.left_top() + vec2(0.0, 1.0), Align2::LEFT_TOP, s.label, medium(11.5), dim);
     painter.text(r.right_top() + vec2(0.0, 1.0), Align2::RIGHT_TOP, &s.text, bold(11.5), strong);
 
-    let track = Rect::from_min_max(pos2(r.left(), r.bottom() - 10.0), pos2(r.right(), r.bottom() - 6.0));
-    painter.rect_filled(track, 2.0, FRAME_LIFT);
+    let track = Rect::from_min_max(pos2(r.left(), r.bottom() - 11.0), pos2(r.right(), r.bottom() - 5.0));
     let x = |v: f32| track.left() + track.width() * ((v - s.min) / (s.max - s.min)).clamp(0.0, 1.0);
-    let Some(value) = s.value else { return (None, resp) };
+    let Some(value) = s.value else {
+        pill(painter, track, FRAME_SHADE, FRAME_SHADE, FRAME_SHADE);
+        return (None, resp);
+    };
+    pill(painter, track.translate(vec2(0.0, 1.0)), Color32::WHITE, Color32::WHITE, Color32::WHITE);
+    pill(painter, track, mix(GROOVE, FRAME_LINE, 0.6), GROOVE, FRAME_LINE);
     let (a, b) = (x(s.from).min(x(value)), x(s.from).max(x(value)));
-    painter.rect_filled(Rect::from_x_y_ranges(a..=b, track.y_range()), 2.0, ACCENT);
+    if b - a > 1.0 {
+        let fill = Rect::from_x_y_ranges(a..=b, track.y_range());
+        pill(painter, fill, mix(ACCENT, SPROUT, 0.55), ACCENT, mix(ACCENT, LEAF_DEEP, 0.3));
+    }
     let hot = resp.hovered() || resp.dragged();
-    painter.circle_filled(pos2(x(value), track.center().y), if hot { 6.0 } else { 5.0 }, TEXT);
+    let (thumb, radius) = (pos2(x(value), track.center().y), if hot { 7.5 } else { 6.5 });
+    painter.circle_filled(thumb + vec2(0.0, 1.5), radius + 0.5, Color32::from_black_alpha(35));
+    let pearl = Rect::from_center_size(thumb, vec2(radius, radius) * 2.0);
+    pill(painter, pearl, Color32::WHITE, GROOVE, if hot { ACCENT } else { mix(FRAME_LINE, TEXT_DIM, 0.45) });
+    painter.circle_filled(thumb - vec2(1.6, 2.2), radius * 0.28, Color32::WHITE);
 
     let mut new = None;
     if resp.double_clicked() {

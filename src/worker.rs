@@ -52,7 +52,7 @@ impl Worker {
         };
         let stop = quit.clone();
         let thread = std::thread::Builder::new()
-            .name("pitch-correct worker".into())
+            .name("kielo worker".into())
             .spawn(move || {
                 while !stop.load(SeqCst) {
                     state.tick();
