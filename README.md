@@ -6,6 +6,17 @@ A vocal editor plugin (VST3 / CLAP) written in Rust with [nih-plug](https://gith
 It turns a sung vocal into notes on a piano roll. You drag them, draw over them, stretch them and split them, and
 hear the result in time with your song. It's meant for one voice at a time, without reverb, delay or backing.
 
+## Download
+
+Grab the latest build for your platform. Each zip holds the VST3 and CLAP versions; see
+[Installing](#installing) for where they go.
+
+- [Windows](https://github.com/ColemanSWE/kielo/releases/latest/download/Kielo-windows.zip)
+- [macOS](https://github.com/ColemanSWE/kielo/releases/latest/download/Kielo-macos.zip) (Apple Silicon and Intel)
+- [Linux](https://github.com/ColemanSWE/kielo/releases/latest/download/Kielo-linux.zip)
+
+Older versions are on the [releases page](https://github.com/ColemanSWE/kielo/releases).
+
 ## Using it
 
 1. Put the plugin on the vocal's mixer track, before the other effects.
@@ -73,15 +84,54 @@ what's there. The first vowel lands on the playhead.
 4. **Playback** ([src/engine.rs](src/engine.rs)). The audio thread plays the finished render at the song position. It
    never allocates or waits, except when bouncing offline, where it waits for the last edits to finish.
 
-## Building
+## Installing
+
+Unzip the download (or take the bundles from `target/bundled/` if you built them), copy them into your plugin
+folders, then rescan plugins in your DAW.
+
+| Platform | VST3 | CLAP |
+|---|---|---|
+| Windows | `C:\Program Files\Common Files\VST3\` | `C:\Program Files\Common Files\CLAP\` |
+| macOS | `~/Library/Audio/Plug-Ins/VST3/` | `~/Library/Audio/Plug-Ins/CLAP/` |
+| Linux | `~/.vst3/` | `~/.clap/` |
+
+On macOS the bundles aren't code-signed. If you download a build rather than compiling it yourself, macOS may refuse
+to load it; clear the quarantine flag first:
 
 ```sh
-cargo xtask bundle kielo --release      # -> target/bundled/Kielo.{clap,vst3}
-cargo test                              # analysis, rendering, fake host and editor tests
-cargo test --release --test no_alloc    # the audio thread doesn't allocate
+xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Kielo.vst3 ~/Library/Audio/Plug-Ins/CLAP/Kielo.clap
+```
+
+Kielo is VST3 and CLAP only, with no AU or AAX, so it won't load in Logic Pro or Pro Tools.
+
+**Tested on:** macOS with FL Studio. Windows and Linux builds are checked by CI but haven't been tried in a host yet;
+reports are welcome.
+
+## Building
+
+You need a recent stable [Rust toolchain](https://rustup.rs).
+
+```sh
+cargo xtask bundle kielo --release            # -> target/bundled/Kielo.{clap,vst3}
+cargo xtask bundle-universal kielo --release  # macOS: one bundle for Apple Silicon and Intel
+cargo test                                    # analysis, rendering, fake host and editor tests
+cargo test --release --test no_alloc          # the audio thread doesn't allocate
 cargo run --features standalone --bin kielo_standalone -- --backend dummy
 cargo run --release --example offline -- in.wav out.wav 9 1 1 0.5
 ```
+
+The universal macOS build needs both targets first: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
+
+**Linux** also needs these development packages (Debian/Ubuntu names):
+
+```sh
+sudo apt install libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1-dev \
+  libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev \
+  libxcb-shape0-dev libxcb-xfixes0-dev
+```
+
+Every push builds and tests all three platforms on GitHub Actions. Pushing a `v*` tag that matches the version in
+`Cargo.toml` (for example `v0.1.0`) also publishes a release with the zips linked above.
 
 The offline example corrects a WAV file to a key (0-11, C = 0) and scale (0 chromatic, 1 major, 2 minor, then as in the menu), with a strength and
 steadiness from 0 to 1. It prints the notes and how much of the result landed on pitch.
@@ -100,3 +150,7 @@ leans the way the note is off, and hangs straight when it's in tune.
 The typefaces are [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans) and
 [Instrument Serif](https://github.com/Instrument/instrument-serif), bundled under the SIL Open Font License 1.1
 (`assets/fonts/OFL.txt` and `assets/fonts/InstrumentSerif-OFL.txt`).
+
+## License
+
+Kielo is free software under the GNU General Public License v3.0 or later; see [LICENSE](LICENSE).

@@ -7,6 +7,8 @@ version = "0.1.0"
 edition = "2021"
 description = "A vocal pitch editor: correct notes by hand on a piano roll"
 license = "GPL-3.0-or-later"
+homepage = "https://github.com/ColemanSWE/kielo"
+repository = "https://github.com/ColemanSWE/kielo"
 publish = false
 
 [lib]

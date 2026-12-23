@@ -34,7 +34,7 @@ pub struct Kielo {
 impl Plugin for Kielo {
     const NAME: &'static str = "Kielo";
     const VENDOR: &'static str = "ColemanSWE";
-    const URL: &'static str = "";
+    const URL: &'static str = env!("CARGO_PKG_HOMEPAGE");
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
@@ -118,8 +118,8 @@ impl Plugin for Kielo {
 impl ClapPlugin for Kielo {
     const CLAP_ID: &'static str = "com.colemanswe.kielo";
     const CLAP_DESCRIPTION: Option<&'static str> = Some("Correct a vocal's pitch by hand on a piano roll");
-    const CLAP_MANUAL_URL: Option<&'static str> = None;
-    const CLAP_SUPPORT_URL: Option<&'static str> = None;
+    const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
+    const CLAP_SUPPORT_URL: Option<&'static str> = Some("https://github.com/ColemanSWE/kielo/issues");
     const CLAP_FEATURES: &'static [ClapFeature] =
         &[ClapFeature::AudioEffect, ClapFeature::Stereo, ClapFeature::Mono, ClapFeature::PitchCorrection];
 }
