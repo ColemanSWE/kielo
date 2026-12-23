@@ -104,8 +104,8 @@ xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Kielo.vst3 ~/Librar
 
 Kielo is VST3 and CLAP only, with no AU or AAX, so it won't load in Logic Pro or Pro Tools.
 
-**Tested on:** macOS with FL Studio. Windows and Linux builds are checked by CI but haven't been tried in a host yet;
-reports are welcome.
+**Tested on:** macOS and Windows with FL Studio. Linux builds are checked by CI but haven't been tried in a host
+yet; reports are welcome.
 
 ## Building
 
