@@ -127,7 +127,7 @@ The universal macOS build needs both targets first: `rustup target add aarch64-a
 ```sh
 sudo apt install libasound2-dev libgl-dev libjack-dev libx11-xcb-dev libxcb1-dev \
   libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev \
-  libxcb-shape0-dev libxcb-xfixes0-dev
+  libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
 ```
 
 Every push builds and tests all three platforms on GitHub Actions. Pushing a `v*` tag that matches the version in
